@@ -3,6 +3,9 @@
 """
 
 # Recommended Command Line Arguments:
+    # SMPL pose streaming for SONIC encoder mode (no VR3PT fields)
+    python pico_manager_thread_server.py --manager --pose-only
+
     # With VR3 PT visualization (by --vis_vr3pt) and optional SMPL body visualization (by --vis_smpl)
     # If you want to enable waist tracking in the VR3 PT visualization, please add --waist_tracking
     python pico_manager_thread_server.py --manager \
@@ -79,6 +82,45 @@ try:
     import xrobotoolkit_sdk as xrt
 except ImportError:
     xrt = None
+
+
+def _first_pose_value(name: str, getter):
+    try:
+        pose = getter()
+        if pose is None:
+            return f"{name}=None"
+        return f"{name}[0]={float(pose[0]):.4f}"
+    except Exception as e:
+        return f"{name}=ERR:{type(e).__name__}"
+
+
+def _motion_tracker_status() -> str:
+    if xrt is None or not hasattr(xrt, "num_motion_data_available"):
+        return "motion=unavailable"
+    try:
+        n = int(xrt.num_motion_data_available())
+        if n <= 0:
+            return "motion=0"
+        serials = []
+        if hasattr(xrt, "get_motion_tracker_serial_numbers"):
+            serials = list(xrt.get_motion_tracker_serial_numbers())
+        return f"motion={n} serials={serials}"
+    except Exception as e:
+        return f"motion=ERR:{type(e).__name__}"
+
+
+def _print_xrt_wait_status(prefix: str = "XRT") -> None:
+    if xrt is None:
+        print(f"[{prefix}] xrobotoolkit_sdk is not imported")
+        return
+    parts = [
+        f"body={bool(xrt.is_body_data_available())}",
+        _first_pose_value("head", xrt.get_headset_pose),
+        _first_pose_value("left", xrt.get_left_controller_pose),
+        _first_pose_value("right", xrt.get_right_controller_pose),
+        _motion_tracker_status(),
+    ]
+    print(f"[{prefix}] Waiting for body data: " + ", ".join(parts))
 
 try:
     from gear_sonic.utils.teleop.solver.hand.g1_gripper_ik_solver import (
@@ -369,8 +411,11 @@ def run_vr3pt_live_visualizer():
     subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
     xrt.init()
     print("Waiting for body tracking data...")
+    last_wait_status = 0.0
     while not xrt.is_body_data_available():
-        print("waiting for body data...")
+        if time.time() - last_wait_status >= 2.0:
+            _print_xrt_wait_status("Manager")
+            last_wait_status = time.time()
         time.sleep(1)
 
     print("Body data available! Capturing VR 3-point pose...")
@@ -419,8 +464,11 @@ def run_vr3pt_realtime_visualizer(update_hz: int = 10):
     subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
     xrt.init()
     print("Waiting for body tracking data...")
+    last_wait_status = 0.0
     while not xrt.is_body_data_available():
-        print("waiting for body data...")
+        if time.time() - last_wait_status >= 2.0:
+            _print_xrt_wait_status("Manager")
+            last_wait_status = time.time()
         time.sleep(1)
 
     print("Body data available! Starting real-time visualization...")
@@ -1180,6 +1228,7 @@ class PoseStreamer:
         record_dir: str,
         record_format: str,
         log_prefix: str = "PoseLoop",
+        send_vr3pt_fields: bool = True,
     ):
         self.socket = socket
         self.reader = reader
@@ -1187,6 +1236,7 @@ class PoseStreamer:
         self.target_fps = target_fps
         self.record_dir = record_dir
         self.log_prefix = log_prefix
+        self.send_vr3pt_fields = send_vr3pt_fields
 
         # Injected dependencies
         self.reader = reader
@@ -1406,16 +1456,19 @@ class PoseStreamer:
         joint_pos[G1_R_WRIST_PITCH_IDX] = g1_r_wrist_pitch[0]
         joint_pos[G1_R_WRIST_YAW_IDX] = g1_r_wrist_yaw[0]
 
-        # Process SMPL pose to get calibrated 3-point VR pose and update visualization
-        # Pass SMPL local joints for optional body visualization in the VR3Pt viewer
-        smpl_joints_for_vis = (
-            latest_data["smpl_joints_local"].detach().cpu().numpy()[0]
-            if self.three_point.enable_smpl_vis
-            else None
-        )
-        vr_3pt_pose = self.three_point.process_smpl_pose(
-            sample["body_poses_np"], smpl_joints_local=smpl_joints_for_vis
-        )
+        # Only include VR 3-point fields when explicitly enabled. The SONIC C++
+        # ZMQ endpoint treats vr_position as a request for VR3PT control; pose-only
+        # mode must omit it so the local encoder stays in SMPL mode.
+        vr_3pt_pose = None
+        if self.send_vr3pt_fields or self.three_point.enable_smpl_vis:
+            smpl_joints_for_vis = (
+                latest_data["smpl_joints_local"].detach().cpu().numpy()[0]
+                if self.three_point.enable_smpl_vis
+                else None
+            )
+            vr_3pt_pose = self.three_point.process_smpl_pose(
+                sample["body_poses_np"], smpl_joints_local=smpl_joints_for_vis
+            )
         ##### From @Jiefeng for directly setting the joint position ######
 
         self.frame_buffer["smpl_pose"].append(use_pose)
@@ -1445,8 +1498,6 @@ class PoseStreamer:
                 "body_quat_w": np.stack((self.frame_buffer["body_quat_w"]), axis=0),
                 "joint_pos": np.stack((self.frame_buffer["joint_pos"]), axis=0),
                 "joint_vel": np.zeros((N, 29)),
-                "vr_position": vr_3pt_pose[:, :3].flatten(),
-                "vr_orientation": vr_3pt_pose[:, 3:].flatten(),
                 "frame_index": np.array((self.frame_buffer["frame_index"]), dtype=np.int64),
                 "left_trigger": np.array([left_trigger], dtype=np.float32),
                 "right_trigger": np.array([right_trigger], dtype=np.float32),
@@ -1468,6 +1519,9 @@ class PoseStreamer:
                     [self.yaw_accumulator.yaw_angle_change()], dtype=np.float32
                 ),
             }
+            if self.send_vr3pt_fields and vr_3pt_pose is not None:
+                numpy_data["vr_position"] = vr_3pt_pose[:, :3].flatten()
+                numpy_data["vr_orientation"] = vr_3pt_pose[:, 3:].flatten()
 
             packed_message = pack_pose_message(numpy_data, topic="pose")
             self.socket.send(packed_message)
@@ -1517,8 +1571,11 @@ def run_pico(
     subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
     xrt.init()
     print("Waiting for body tracking data...")
+    last_wait_status = 0.0
     while not xrt.is_body_data_available():
-        print("waiting for body data...")
+        if time.time() - last_wait_status >= 2.0:
+            _print_xrt_wait_status("Pico")
+            last_wait_status = time.time()
         time.sleep(1)
     context = zmq.Context()
     socket = context.socket(zmq.PUB)
@@ -1818,6 +1875,8 @@ def run_pico_manager(
     with_g1_robot: bool = True,
     enable_waist_tracking: bool = False,
     enable_smpl_vis: bool = False,
+    pose_only: bool = False,
+    auto_start_pose: bool = False,
 ):
     """
     Manager: creates shared PUB socket and runs pose/planner streamers based on current mode.
@@ -1825,16 +1884,24 @@ def run_pico_manager(
       A+X: Toggle between planner and pose mode
       A+B+X+Y: Toggle policy start/stop
     """
+    if pose_only and enable_vis_vr3pt:
+        print("[Manager] --pose-only ignores --vis_vr3pt to avoid VR 3-point control")
+        enable_vis_vr3pt = False
+
     if xrt is None:
         raise ImportError(
             "XRoboToolkit SDK not available. Install xrobotoolkit_sdk to run the manager."
         )
     subprocess.Popen(["bash", "/opt/apps/roboticsservice/runService.sh"])
     xrt.init()
-    print("Waiting for body tracking data...")
-    while not xrt.is_body_data_available():
-        print("waiting for body data...")
-        time.sleep(1)
+    if xrt.is_body_data_available():
+        print("[Manager] Body tracking data is available")
+    else:
+        print(
+            "[Manager] Body tracking data is not available yet; "
+            "starting ZMQ/button loop anyway so controller commands can reach SONIC"
+        )
+        _print_xrt_wait_status("Manager")
 
     context = zmq.Context()
     socket = context.socket(zmq.PUB)
@@ -1872,6 +1939,7 @@ def run_pico_manager(
         record_dir=record_dir,
         record_format=record_format,
         log_prefix="PoseLoop",
+        send_vr3pt_fields=not pose_only,
     )
     planner_streamer = PlannerStreamer(
         socket=socket,
@@ -1903,9 +1971,23 @@ def run_pico_manager(
     #   Global action (any mode, highest priority): left_grip + right_grip --> broadcast "ctrl/reset_env"
     #     Sim receives this and calls env.reset() to restart the episode.
     #
-    print("Manager controls: A+X=toggle mode, A+B+X+Y=start/stop policy, "
-          "R-stick-click=drop robot, L-grip+R-grip=reset env")
-    current_mode = StreamMode.OFF
+    if pose_only:
+        print(
+            "Manager controls: A+B+X+Y=start/stop SMPL pose stream, "
+            "L-menu=hold pose stream pause, R-stick-click=drop robot, "
+            "L-grip+R-grip=reset env"
+        )
+        print("[Manager] POSE-ONLY active: planner and VR_3PT transitions are disabled")
+    else:
+        print("Manager controls: A+X=toggle mode, A+B+X+Y=start/stop policy, "
+              "R-stick-click=drop robot, L-grip+R-grip=reset env")
+    current_mode = StreamMode.POSE if pose_only and auto_start_pose else StreamMode.OFF
+    last_pose_start_broadcast = 0.0
+    if current_mode == StreamMode.POSE:
+        pose_streamer.reset_yaw()
+        socket.send(build_command_message(start=True, stop=False, planner=False))
+        last_pose_start_broadcast = time.time()
+        print("[Manager] Auto-started POSE-ONLY SMPL stream")
     # Track which mode VR_3PT was entered from, so left_axis_click returns to it.
     # Will be either PLANNER or PLANNER_FROZEN_UPPER_BODY.
     vr3pt_parent_mode = StreamMode.PLANNER
@@ -1916,7 +1998,12 @@ def run_pico_manager(
         prev_left_axis_click = False
         prev_right_axis_click = False
         prev_both_grips = False
+        last_no_body_status = 0.0
         while True:
+            if not xrt.is_body_data_available() and time.time() - last_no_body_status >= 2.0:
+                _print_xrt_wait_status("Manager")
+                last_no_body_status = time.time()
+
             # Poll Pico controller for buttons/axes
             a_pressed, b_pressed, x_pressed, y_pressed = get_abxy_buttons()
 
@@ -1950,67 +2037,87 @@ def run_pico_manager(
             start_combo = (a_pressed) and (b_pressed) and (x_pressed) and (y_pressed)
 
             new_mode = current_mode
-            if grip_reset_triggered:
-                print("[Manager] Force entering Planner Mode before resetting.")
-                new_mode = StreamMode.PLANNER
-            if current_mode == StreamMode.OFF:
+            if pose_only:
+                if grip_reset_triggered:
+                    print("[Manager] Reset requested; staying in POSE-ONLY mode.")
                 if start_combo and not prev_start_combo:
+                    socket.send(build_command_message(start=True, stop=False, planner=False))
+                    last_pose_start_broadcast = time.time()
+                    print("[Manager] POSE-ONLY start command re-broadcast")
+                    if current_mode != StreamMode.POSE:
+                        new_mode = StreamMode.POSE
+                elif current_mode == StreamMode.OFF:
+                    pass
+                elif current_mode == StreamMode.POSE:
+                    if left_menu_button:
+                        new_mode = StreamMode.POSE_PAUSE
+                elif current_mode == StreamMode.POSE_PAUSE:
+                    if not left_menu_button:
+                        new_mode = StreamMode.POSE
+                else:
+                    new_mode = StreamMode.POSE
+            else:
+                if grip_reset_triggered:
+                    print("[Manager] Force entering Planner Mode before resetting.")
                     new_mode = StreamMode.PLANNER
-                    # Calibrate VR 3pt tracking NOW: operator should be in zero-ref pose.
-                    # Uses the current Pico SMPL frame + FK of all-zero body joints.
-                    sample = reader.get_latest()
-                    if sample is not None:
-                        three_point.calibrate_now(sample["body_poses_np"])
-                    else:
-                        print("[Manager] WARNING: No SMPL data available for calibration")
+                if current_mode == StreamMode.OFF:
+                    if start_combo and not prev_start_combo:
+                        new_mode = StreamMode.PLANNER
+                        # Calibrate VR 3pt tracking NOW: operator should be in zero-ref pose.
+                        # Uses the current Pico SMPL frame + FK of all-zero body joints.
+                        sample = reader.get_latest()
+                        if sample is not None:
+                            three_point.calibrate_now(sample["body_poses_np"])
+                        else:
+                            print("[Manager] WARNING: No SMPL data available for calibration")
 
-            elif current_mode == StreamMode.PLANNER:
-                # Chain 2: POSE <--(ax)--> PLANNER <--(left_axis_click)--> VR_3PT
-                if start_combo and not prev_start_combo:
-                    new_mode = StreamMode.OFF
-                elif ax_pressed and not prev_ax_pressed:
-                    new_mode = StreamMode.POSE
-                elif left_axis_click and not prev_left_axis_click:
-                    new_mode = StreamMode.PLANNER_VR_3PT
+                elif current_mode == StreamMode.PLANNER:
+                    # Chain 2: POSE <--(ax)--> PLANNER <--(left_axis_click)--> VR_3PT
+                    if start_combo and not prev_start_combo:
+                        new_mode = StreamMode.OFF
+                    elif ax_pressed and not prev_ax_pressed:
+                        new_mode = StreamMode.POSE
+                    elif left_axis_click and not prev_left_axis_click:
+                        new_mode = StreamMode.PLANNER_VR_3PT
 
-            elif current_mode == StreamMode.POSE:
-                if start_combo and not prev_start_combo:
-                    new_mode = StreamMode.OFF
-                elif ax_pressed and not prev_ax_pressed:
-                    new_mode = StreamMode.PLANNER  # Enter chain 2
-                elif by_pressed and not prev_by_pressed:
-                    new_mode = StreamMode.PLANNER_FROZEN_UPPER_BODY  # Enter chain 1
-                elif left_menu_button:
-                    new_mode = StreamMode.POSE_PAUSE
+                elif current_mode == StreamMode.POSE:
+                    if start_combo and not prev_start_combo:
+                        new_mode = StreamMode.OFF
+                    elif ax_pressed and not prev_ax_pressed:
+                        new_mode = StreamMode.PLANNER  # Enter chain 2
+                    elif by_pressed and not prev_by_pressed:
+                        new_mode = StreamMode.PLANNER_FROZEN_UPPER_BODY  # Enter chain 1
+                    elif left_menu_button:
+                        new_mode = StreamMode.POSE_PAUSE
 
-            elif current_mode == StreamMode.PLANNER_FROZEN_UPPER_BODY:
-                # Chain 1: POSE <--(by)--> FROZEN <--(left_axis_click)--> VR_3PT
-                if start_combo and not prev_start_combo:
-                    new_mode = StreamMode.OFF
-                elif by_pressed and not prev_by_pressed:
-                    new_mode = StreamMode.POSE
-                elif left_axis_click and not prev_left_axis_click:
-                    new_mode = StreamMode.PLANNER_VR_3PT
+                elif current_mode == StreamMode.PLANNER_FROZEN_UPPER_BODY:
+                    # Chain 1: POSE <--(by)--> FROZEN <--(left_axis_click)--> VR_3PT
+                    if start_combo and not prev_start_combo:
+                        new_mode = StreamMode.OFF
+                    elif by_pressed and not prev_by_pressed:
+                        new_mode = StreamMode.POSE
+                    elif left_axis_click and not prev_left_axis_click:
+                        new_mode = StreamMode.PLANNER_VR_3PT
 
-            elif current_mode == StreamMode.POSE_PAUSE:
-                if start_combo and not prev_start_combo:
-                    new_mode = StreamMode.OFF
-                elif not left_menu_button:
-                    new_mode = StreamMode.POSE
+                elif current_mode == StreamMode.POSE_PAUSE:
+                    if start_combo and not prev_start_combo:
+                        new_mode = StreamMode.OFF
+                    elif not left_menu_button:
+                        new_mode = StreamMode.POSE
 
-            elif current_mode == StreamMode.PLANNER_VR_3PT:
-                # VR_3PT is reachable from both chains:
-                #   left_axis_click → return to parent (PLANNER or FROZEN)
-                #   ax_pressed      → POSE (chain 2 exit)
-                #   by_pressed      → POSE (chain 1 exit)
-                if start_combo and not prev_start_combo:
-                    new_mode = StreamMode.OFF
-                elif left_axis_click and not prev_left_axis_click:
-                    new_mode = vr3pt_parent_mode  # Return to parent mode
-                elif ax_pressed and not prev_ax_pressed:
-                    new_mode = StreamMode.POSE
-                elif by_pressed and not prev_by_pressed:
-                    new_mode = StreamMode.POSE
+                elif current_mode == StreamMode.PLANNER_VR_3PT:
+                    # VR_3PT is reachable from both chains:
+                    #   left_axis_click → return to parent (PLANNER or FROZEN)
+                    #   ax_pressed      → POSE (chain 2 exit)
+                    #   by_pressed      → POSE (chain 1 exit)
+                    if start_combo and not prev_start_combo:
+                        new_mode = StreamMode.OFF
+                    elif left_axis_click and not prev_left_axis_click:
+                        new_mode = vr3pt_parent_mode  # Return to parent mode
+                    elif ax_pressed and not prev_ax_pressed:
+                        new_mode = StreamMode.POSE
+                    elif by_pressed and not prev_by_pressed:
+                        new_mode = StreamMode.POSE
 
             # Handle mode transitions before running loop
             if new_mode != current_mode:
@@ -2044,6 +2151,9 @@ def run_pico_manager(
             # Run one iteration of the new mode
             if new_mode == StreamMode.POSE:
                 pose_streamer.run_once()
+                if pose_only and time.time() - last_pose_start_broadcast >= 1.0:
+                    socket.send(build_command_message(start=True, stop=False, planner=False))
+                    last_pose_start_broadcast = time.time()
             elif (
                 new_mode == StreamMode.PLANNER
                 or new_mode == StreamMode.PLANNER_FROZEN_UPPER_BODY
@@ -2064,6 +2174,7 @@ def run_pico_manager(
                     socket.send(build_command_message(start=True, stop=False, planner=True))
                 elif new_mode == StreamMode.POSE:
                     socket.send(build_command_message(start=True, stop=False, planner=False))
+                    last_pose_start_broadcast = time.time()
 
                 print(f"[Manager] StreamMode switch: {current_mode.name} -> {new_mode.name}")
                 current_mode = new_mode
@@ -2168,6 +2279,20 @@ if __name__ == "__main__":
         action="store_true",
         help="Enable SMPL body joint visualization (24 joint spheres) in the VR3pt viewer",
     )
+    parser.add_argument(
+        "--pose-only",
+        "--pose_only",
+        dest="pose_only",
+        action="store_true",
+        help="Stream only SMPL pose data for SONIC encoder mode; disables planner/VR3PT mode transitions and omits vr_position fields",
+    )
+    parser.add_argument(
+        "--auto-start-pose",
+        "--auto_start_pose",
+        dest="auto_start_pose",
+        action="store_true",
+        help="When used with --pose-only, start SMPL pose streaming immediately and re-broadcast the start command periodically",
+    )
     args = parser.parse_args()
 
     # Standalone VR3Pt test modes (exit after finishing)
@@ -2208,6 +2333,8 @@ if __name__ == "__main__":
             with_g1_robot=with_g1_robot,
             enable_waist_tracking=args.waist_tracking,
             enable_smpl_vis=args.vis_smpl,
+            pose_only=args.pose_only,
+            auto_start_pose=args.auto_start_pose,
         )
     else:
         # Run legacy single-thread pose streaming
